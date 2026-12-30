@@ -29,8 +29,6 @@ $module = 'Admin';
 
 switch ($method) {
     case 'GET':
-
-        // assuming email is obtained from the JWT token 
         $email = $username;
 
         if (!$email) {
@@ -45,6 +43,28 @@ switch ($method) {
             http_response_code(400);
             echo json_encode(['error' => 'Invalid or missing type parameter.']);
             exit;
+        }
+
+        if ($type === 'me') {
+            $rbac = rbacCurrent();
+            http_response_code(200);
+            echo json_encode([
+                'user_id' => $rbac->getUserId(),
+                'email' => $rbac->getEmail(),
+                'roles' => $rbac->getRoles(),
+                'permissions' => $rbac->getPermissions(),
+                'employee_id' => $rbac->getEmployeeId(),
+                'is_super_user' => $rbac->isSuperUser(),
+                'is_it_admin' => $rbac->isItAdmin(),
+            ]);
+            break;
+        }
+
+        if ($type === 'assignable-roles') {
+            rbacAuthorize('access.roles.read.standard');
+            http_response_code(200);
+            echo json_encode(['roles' => rbacCurrent()->visibleRoles()]);
+            break;
         }
 
         if ($type === 'vms') {

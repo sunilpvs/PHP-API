@@ -17,7 +17,8 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/LoginUser.php'
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
 
 // Validate login and authenticate JWT
-authenticateJWT();
+authenticateLmsJWT();
+rbacAuthorize('leave.manage.all');
 
 // read app.ini configuration file
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini', true);

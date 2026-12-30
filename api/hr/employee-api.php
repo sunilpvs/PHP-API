@@ -37,11 +37,35 @@ $auth = new UserLogin();
 $username = $auth->getUserIdFromJWT() ? $auth->getUserIdFromJWT() : 'Guest user';
 $module = 'Human Resource Management';
 
+function employeeRbacResponse($rbac, $employee, bool $allowOwnSensitive = false)
+{
+    $isOwn = is_array($employee)
+        && $allowOwnSensitive
+        && (int)($employee['id'] ?? 0) === (int)$rbac->getEmployeeId();
+    if (!is_array($employee)
+        || $rbac->isSuperUser()
+        || $rbac->can('employee.read.all')
+        || $isOwn
+    ) {
+        return $employee;
+    }
+
+    foreach ([
+        'aadhar', 'uan', 'pan', 'esi_no', 'bank_name', 'bank_account_no',
+        'ifsc_code', 'monthly_gross', 'personal_email', 'tds_applicable',
+    ] as $field) {
+        unset($employee[$field]);
+    }
+
+    return $employee;
+}
+
 switch ($method) {
     case 'GET':
         $logger->log("GET request received");
         try {
             if (isset($_GET['download-template']) && $_GET['download-template'] == 'true') {
+                rbacAuthorize('employee.manage.all');
                 $excelTemplateHelper->generateTemplate();
                 http_response_code(200);
                 echo json_encode(["message" => "Template generated successfully."]);
@@ -54,6 +78,7 @@ switch ($method) {
 
         try {
             if (isset($_GET['export-employees']) && $_GET['export-employees'] == 'true') {
+                rbacAuthorize('employee.manage.all');
                 $exportQuery = $employeeOb->getExportQuery();
                 $exportExcelHelper->generateExport($exportQuery);
                 http_response_code(200);
@@ -67,9 +92,10 @@ switch ($method) {
         // get employee with id 
         if (isset($_GET['id'])) {
             $id = $_GET['id'];
+            rbacAuthorizeEmployee((int)$id, 'employee.read.all', 'employee.read.assigned', 'employee.read.self');
             $employee = $employeeOb->getEmployeeById($id, $module, $username);
             http_response_code(200);
-            echo json_encode(['employee' => $employee]);
+            echo json_encode(['employee' => employeeRbacResponse(rbacCurrent(), $employee[0] ?? $employee, true)]);
             break;
         }
 
@@ -77,12 +103,39 @@ switch ($method) {
         if (isset($_GET['email'])) {
             $email = $_GET['email'];
             $employee = $employeeOb->getEmployeeByEmail($email, $module, $username);
+            $employeeId = (int)($employee[0]['id'] ?? $employee['id'] ?? 0);
+            rbacAuthorizeEmployee($employeeId, 'employee.read.all', 'employee.read.assigned', 'employee.read.self');
             http_response_code(200);
-            echo json_encode(['employee' => $employee]);
+            echo json_encode(['employee' => employeeRbacResponse(rbacCurrent(), $employee[0] ?? $employee, true)]);
+            break;
+        }
+
+        if (isset($_GET['search'])) {
+            rbacAuthorize('employee.read.all');
+            try {
+                $response = $employeeOb->searchActiveEmployeesForAdvance(
+                    $_GET['search'],
+                    $_GET['limit'] ?? null,
+                    $_GET['entity_id'] ?? null,
+                    $module,
+                    $username
+                );
+                http_response_code(200);
+            } catch (InvalidArgumentException $e) {
+                http_response_code(400);
+                $response = ['error' => $e->getMessage()];
+            } catch (Exception $e) {
+                http_response_code(500);
+                $response = ['error' => 'Unable to search employees.'];
+                $logger->log('Failed to search employees for advance: ' . $e->getMessage(), 'api', $module, $username);
+            }
+            echo json_encode($response);
+            $logger->logRequestAndResponse($_GET, $response);
             break;
         }
 
         if (isset($_GET['check-email-exists'])) {
+            rbacAuthorize('employee.manage.all');
             $email = $_GET['check-email-exists'];
             $employee = $employeeOb->checkM365UserExists($email, $module, $username);
             if ($employee == null) {
@@ -95,42 +148,42 @@ switch ($method) {
             break;
         }
 
-        // get only active employees
-        if (isset($_GET['status']) && $_GET['status'] == 'active') {
-            
+        try {
+            $filters = $employeeOb->normalizeEmployeeListFilters($_GET);
+            if (!rbacCurrent()->can('employee.read.all')) {
+                if (!rbacCurrent()->can('employee.read.assigned')) {
+                    http_response_code(403);
+                    echo json_encode(['error' => 'Employee list access is not allowed.']);
+                    break;
+                }
+                $filters['manager_email'] = rbacCurrent()->getEmail();
+            }
             $page = isset($_GET['page']) ? max(1, intval($_GET['page'])) : 1;
-            $limit = isset($_GET['limit']) ? max(1, intval($_GET['limit'])) : 10;
+            $limit = isset($_GET['limit']) ? max(1, min(100, intval($_GET['limit']))) : 10;
             $offset = ($page - 1) * $limit;
-            $employees = $employeeOb->getPaginatedActiveEmployees($offset, $limit, $module, $username);
-            $total = $employeeOb->getActiveEmployeesCount($module, $username);
+            $employees = $employeeOb->getPaginatedEmployees($offset, $limit, $module, $username, $filters);
+            $total = $employeeOb->getEmployeesCount($module, $username, $filters);
             $response = [
                 'total' => $total,
                 'page' => $page,
                 'limit' => $limit,
-                'employees' => $employees,
+                'employees' => array_map(
+                    static fn($employee) => employeeRbacResponse(rbacCurrent(), $employee),
+                    $employees
+                ),
+                'applied_filters' => (object)$filters,
             ];
             http_response_code(200);
-            echo json_encode($response);
-            break;
+        } catch (InvalidArgumentException $e) {
+            http_response_code(400);
+            $response = ['error' => $e->getMessage()];
         }
-
-        // paginated employees response
-        $page = isset($_GET['page']) ? max(1, intval($_GET['page'])) : 1;
-        $limit = isset($_GET['limit']) ? max(1, intval($_GET['limit'])) : 10;
-        $offset = ($page - 1) * $limit;
-        $employees = $employeeOb->getPaginatedEmployees($offset, $limit, $module, $username);
-        $total = $employeeOb->getEmployeesCount($module, $username);
-        $response = [
-            'total' => $total,
-            'page' => $page,
-            'limit' => $limit,
-            'employees' => $employees,
-        ];
-        http_response_code(200);
         echo json_encode($response);
+        $logger->logRequestAndResponse($_GET, $response);
         break;
 
     case 'POST':
+        rbacAuthorize('employee.manage.all');
         $logger->log("POST request received");
 
         if (isset($_GET['action']) && strtolower(trim($_GET['action'])) === 'deactivate') {
@@ -144,6 +197,14 @@ switch ($method) {
 
             try {
                 $employeeId = (int) $_GET['id'];
+                $exitDate = $input['exit_date'] ?? $_GET['exit_date'] ?? null;
+                if (!is_string($exitDate) || !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $exitDate)) {
+                    http_response_code(400);
+                    $response = ['error' => 'A valid exit_date in YYYY-MM-DD format is required'];
+                    echo json_encode($response);
+                    $logger->logRequestAndResponse($_GET, $response);
+                    break;
+                }
                 // check if the employee has active status before deactivating
                 $employee = $employeeOb->getEmployeeById($employeeId, $module, $username);
                 if (!$employee || strtolower($employee[0]['emp_status']) !== 'active') {
@@ -154,7 +215,7 @@ switch ($method) {
                     break;
                 }
 
-                $result = $employeeOb->deactivateEmployee($employeeId, $module, $username);
+                $result = $employeeOb->deactivateEmployee($employeeId, $exitDate, $module, $username);
                 if ($result) {
                     http_response_code(200);
                     $response = ['message' => 'Employee deactivated successfully'];
@@ -162,6 +223,22 @@ switch ($method) {
                     http_response_code(404);
                     $response = ['error' => 'Employee not found'];
                 }
+            } catch (EmployeeAdvanceOutstandingException $e) {
+                http_response_code(409);
+                $response = [
+                    'error' => $e->getMessage(),
+                    'outstanding_advances' => $e->advances
+                ];
+            } catch (EmployeeOffboardingBlockedException $e) {
+                http_response_code(409);
+                $response = [
+                    'error' => $e->getMessage(),
+                    'outstanding_advances' => $e->advances,
+                    'tds_reconciliation' => $e->tdsReconciliation
+                ];
+            } catch (InvalidArgumentException $e) {
+                http_response_code(400);
+                $response = ['error' => $e->getMessage()];
             } catch (Exception $e) {
                 http_response_code(500);
                 $response = ['error' => 'Failed to deactivate employee' . $e->getMessage()];
@@ -196,16 +273,17 @@ switch ($method) {
         // if m365 is false, then email and personal email are same
 
         if (
-            isset($input['f_name']) && isset($input['l_name']) && isset($input['dob']) && isset($input['mobile']) && isset($input['email']) &&
+            isset($input['f_name']) && isset($input['l_name']) && isset($input['gender']) && isset($input['dob']) && isset($input['mobile']) && isset($input['email']) &&
             isset($input['city']) && isset($input['state']) && array_key_exists('pin', $input) && isset($input['country']) && array_key_exists('add1', $input) && array_key_exists('add2', $input) &&
             isset($input['personal_email']) && isset($input['join_date']) && isset($input['emp_type']) &&
             isset($input['emp_status']) && isset($input['entity_id']) && isset($input['department_id']) &&
             isset($input['designation_id']) && array_key_exists('image', $input) && isset($input['uan']) && isset($input['aadhar']) &&
             isset($input['pan_no']) && isset($input['esi_no']) && isset($input['bank_name']) && isset($input['bank_account_no']) &&
-            isset($input['ifsc_code']) && isset($input['m365']) && isset($input['required_payslip']) && isset($input['old_emp_code'])
+            isset($input['ifsc_code']) && isset($input['m365']) && isset($input['required_payslip']) && isset($input['monthly_gross']) && isset($input['old_emp_code'])
         ) {
             $f_name = trim($input['f_name']);
             $l_name = trim($input['l_name']);
+            $gender = trim($input['gender']);
             $dob = trim($input['dob']);
             $email = trim($input['email']);
             $personal_email = trim($input['personal_email']);
@@ -234,7 +312,9 @@ switch ($method) {
             $ifsc_code = trim($input['ifsc_code']);
             $m365 = trim($input['m365']);
             $required_payslip = $input['required_payslip'];
+            $monthly_gross = $input['monthly_gross'];
             $old_emp_code = trim($input['old_emp_code']);
+            $attendance_mode = isset($input['attendance_mode']) ? trim((string) $input['attendance_mode']) : 'SELF';
             // $module = trim($input['module']);
             // $username = trim($input['username']);
 
@@ -291,6 +371,7 @@ switch ($method) {
             $employee = $employeeOb->addEmployeeRecordForManualImport(
                 $f_name,
                 $l_name,
+                $gender,
                 $dob,
                 $email,
                 $personal_email,
@@ -318,8 +399,10 @@ switch ($method) {
                 $ifsc_code,
                 $m365,
                 $required_payslip,
+                $monthly_gross,
                 $officeLocationId,
                 $old_emp_code,
+                $attendance_mode,
                 $username,
                 $module,
                 $username
@@ -346,8 +429,42 @@ switch ($method) {
             break;
         }
 
+        if (strtolower(trim((string)($_GET['action'] ?? ''))) === 'update-tds-applicable') {
+            rbacAuthorize('tds.manage');
+            try {
+                if (!array_key_exists('tds_applicable', $input) || !array_key_exists('reason', $input)) {
+                    throw new InvalidArgumentException('tds_applicable and reason are required.');
+                }
+                $result = $employeeOb->updateEmployeeTdsApplicable(
+                    (int)$id,
+                    $input['tds_applicable'],
+                    $input['reason'],
+                    (int)$username,
+                    $module,
+                    $username
+                );
+                http_response_code(200);
+                echo json_encode(['message' => 'TDS applicability updated.', 'data' => $result]);
+            } catch (TdsNotFoundException $e) {
+                http_response_code(404);
+                echo json_encode(['error' => $e->getMessage()]);
+            } catch (PayrollInputLockedException | PayrollInputBusyException $e) {
+                http_response_code(409);
+                echo json_encode(['error' => $e->getMessage()]);
+            } catch (InvalidArgumentException $e) {
+                http_response_code(400);
+                echo json_encode(['error' => $e->getMessage()]);
+            } catch (Exception $e) {
+                http_response_code(500);
+                $logger->log('Failed to update employee TDS applicability: ' . $e->getMessage(), 'api', $module, $username);
+                echo json_encode(['error' => 'Failed to update TDS applicability.']);
+            }
+            break;
+        }
+
+        rbacAuthorize('employee.manage.all');
         if (
-            isset($input['f_name'], $input['l_name'], $input['dob'], $input['mobile'], $input['email']) &&
+            isset($input['f_name'], $input['l_name'], $input['gender'], $input['dob'], $input['mobile'], $input['email']) &&
             isset($input['city'], $input['state'], $input['country'], $input['personal_email'], $input['join_date'], $input['emp_type']) &&
             isset($input['emp_status'], $input['entity_id'], $input['department_id'], $input['designation_id'], $input['uan']) &&
             isset($input['aadhar'], $input['pan_no'], $input['esi_no'], $input['bank_name'], $input['bank_account_no']) &&
@@ -359,6 +476,7 @@ switch ($method) {
                     intval($id),
                     trim($input['f_name']),
                     trim($input['l_name']),
+                    trim($input['gender']),
                     trim($input['dob']),
                     trim($input['email']),
                     trim($input['personal_email']),
@@ -388,6 +506,7 @@ switch ($method) {
                     $input['m365'],
                     isset($input['office_location_id']) ? intval($input['office_location_id']) : null,
                     trim($input['old_emp_code']),
+                    isset($input['attendance_mode']) ? trim((string) $input['attendance_mode']) : 'SELF',
                     $username,
                     $module,
                     $username
@@ -401,6 +520,19 @@ switch ($method) {
 
                 http_response_code(200);
                 echo json_encode(['message' => 'Employee record updated successfully']);
+            } catch (EmployeeAdvanceOutstandingException $e) {
+                http_response_code(409);
+                echo json_encode([
+                    'error' => $e->getMessage(),
+                    'outstanding_advances' => $e->advances
+                ]);
+            } catch (EmployeeOffboardingBlockedException $e) {
+                http_response_code(409);
+                echo json_encode([
+                    'error' => $e->getMessage(),
+                    'outstanding_advances' => $e->advances,
+                    'tds_reconciliation' => $e->tdsReconciliation
+                ]);
             } catch (Exception $e) {
                 http_response_code(400);
                 echo json_encode(['error' => $e->getMessage()]);

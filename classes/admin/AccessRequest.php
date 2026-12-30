@@ -69,30 +69,50 @@ class AccessRequest
         return $this->conn->runSingle($query, [$request_id]);
     }
 
-    public function getAllUsers($module, $username)
+    public function getAllUsers($module, $username, $includeSuperUsers = false)
     {
-        $query = "SELECT concat(a.f_name,' ',a.l_name) as username, b.email as user_email, c.module_name as access_level, b.module_id as module_id, d.user_role as user_role from tbl_user_modules b
+        $query = "SELECT concat(a.f_name,' ',a.l_name) as username, b.id AS user_module_id, b.email as user_email, c.module_name as access_level, b.module_id as module_id, d.id AS role_id, d.user_role as user_role from tbl_user_modules b
                     join tbl_module c on b.module_id = c.module_id
                     join tbl_users user on b.user_id = user.id 
                     join tbl_contact a on user.email = a.email
-                    join tbl_user_role d on b.user_role_id = d.id WHERE b.enabled=1 AND user.id NOT IN (1,2) ";
+                    join tbl_user_role d on b.user_role_id = d.id WHERE b.enabled=1";
+        if (!$includeSuperUsers) {
+            $query .= ' AND d.id <> 1
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM tbl_user_modules super_um
+                    WHERE super_um.email = b.email
+                      AND super_um.user_role_id = 1
+                      AND super_um.enabled = 1
+                )';
+        }
         $this->logger->logQuery($query, [], 'classes', $module, $username);
         return $this->conn->runQuery($query);
     }
 
-    public function getPaginatedUsers($module, $username, $limit, $offset)
+    public function getPaginatedUsers($module, $username, $limit, $offset, $includeSuperUsers = false)
     {
-        $query = "SELECT concat(a.f_name,' ',a.l_name) as username, b.email as user_email, c.module_name as access_level, b.module_id as module_id, d.user_role as user_role from tbl_user_modules b
+        $query = "SELECT concat(a.f_name,' ',a.l_name) as username, b.id AS user_module_id, b.email as user_email, c.module_name as access_level, b.module_id as module_id, d.id AS role_id, d.user_role as user_role from tbl_user_modules b
                     join tbl_module c on b.module_id = c.module_id
                     join tbl_users user on b.user_id = user.id 
                     join tbl_contact a on user.contact_id = a.id
-                    join tbl_user_role d on b.user_role_id = d.id WHERE b.enabled=1 AND user.id NOT IN (1,2) 
-                    LIMIT $limit OFFSET $offset ";
+                    join tbl_user_role d on b.user_role_id = d.id WHERE b.enabled=1";
+        if (!$includeSuperUsers) {
+            $query .= ' AND d.id <> 1
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM tbl_user_modules super_um
+                    WHERE super_um.email = b.email
+                      AND super_um.user_role_id = 1
+                      AND super_um.enabled = 1
+                )';
+        }
+        $query .= " LIMIT $limit OFFSET $offset ";
         $this->logger->logQuery($query, [$limit, $offset], 'classes', $module, $username);
         return $this->conn->runQuery($query,);
     }
 
-    public function getTotalUsersCount($module, $username)
+    public function getTotalUsersCount($module, $username, $includeSuperUsers = false)
     {
         $query = "SELECT COUNT(*) AS total
               FROM tbl_user_modules b
@@ -100,8 +120,17 @@ class AccessRequest
               JOIN tbl_users user ON b.user_id = user.id
               JOIN tbl_contact a ON user.contact_id = a.id
               JOIN tbl_user_role d ON b.user_role_id = d.id
-              WHERE b.enabled = 1
-              AND user.id NOT IN (1,2)";
+              WHERE b.enabled = 1";
+        if (!$includeSuperUsers) {
+            $query .= ' AND d.id <> 1
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM tbl_user_modules super_um
+                    WHERE super_um.email = b.email
+                      AND super_um.user_role_id = 1
+                      AND super_um.enabled = 1
+                )';
+        }
 
         $result = $this->conn->runSingle($query);
 
@@ -178,22 +207,23 @@ class AccessRequest
         return $emp_name;
     }
 
-    public function deleteUser($email, $user_module_id, $module, $username)
+    public function deleteUser($email, $user_module_id, $module, $username, $roleId = null)
     {
         $query = "DELETE FROM tbl_user_modules WHERE email = ? AND module_id = ?";
-        $this->logger->logQuery($query, [$email, $user_module_id], 'classes', $module, $username);
-        $deletedId = $this->conn->delete($query, [$email, $user_module_id], 'User module access deleted');
+        $params = [$email, $user_module_id];
+        if ($roleId !== null) {
+            $query .= ' AND user_role_id = ?';
+            $params[] = $roleId;
+        }
+        $this->logger->logQuery($query, $params, 'classes', $module, $username);
+        $deletedId = $this->conn->delete($query, $params, 'User module access deleted');
         if (!$deletedId) {
             return false;
         }
 
         $query = "UPDATE tbl_access_requests SET status = 8, approver_id = NULL, approver_name = NULL, approver_email = NULL WHERE email = ? AND requested_module = ?";
         $this->logger->logQuery($query, [$email, $user_module_id], 'classes', $module, $username);
-        $updatedId = $this->conn->update($query, [$email, $user_module_id], 'Access request status reset');
-        if (!$updatedId) {
-            return false;
-        }
-
+        $this->conn->update($query, [$email, $user_module_id], 'Access request status reset');
         return true;
     }
 
@@ -250,6 +280,8 @@ class AccessRequest
             $requested_module_name = "Vendor Management System";
         } else if ($requested_module == 1) {
             $requested_module_name = "Admin Portal";
+        } else if ($requested_module == 2) {
+            $requested_module_name = "HRMS / Default Portal";
         } else if ($requested_module == 3) {
             $requested_module_name = "Warehouse Management System";
         } else if ($requested_module == 5) {
@@ -334,9 +366,13 @@ class AccessRequest
         if ($updatedId && $status == 11) {
             $userId = self::getUserIdfromEmail($requestor_email, $module, $username);
             $query = "INSERT INTO tbl_user_modules(user_id, email, module_id, user_role_id, created_by, enabled)
-                        VALUES(?, ?, $requested_module_id, ?, ?, 1)";
+                        SELECT ?, ?, $requested_module_id, ?, ?, 1
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM tbl_user_modules
+                            WHERE user_id = ? AND module_id = $requested_module_id AND user_role_id = ?
+                        )";
             $this->logger->logQuery($query, [$userId, $requestor_email, $user_role_id, $username], 'classes', $module, $username);
-            $params = [$userId, $requestor_email, $user_role_id, $username];
+            $params = [$userId, $requestor_email, $user_role_id, $approver_id, $userId, $user_role_id];
             $logMessage = 'User module and role assigned upon access approval';
             $insertId = $this->conn->insert($query, $params, $logMessage);
         } else if ($updatedId && $status == 12) {
@@ -347,6 +383,8 @@ class AccessRequest
             $requested_module_name = "Vendor Management System";
         } else if ($requested_module_id == 1) {
             $requested_module_name = "Admin Portal";
+        } else if ($requested_module_id == 2) {
+            $requested_module_name = "HRMS / Default Portal";
         } else if ($requested_module_id == 3) {
             $requested_module_name = "Warehouse Management System";
         } else if ($requested_module_id == 5) {
@@ -425,9 +463,15 @@ class AccessRequest
 
     public function checkDefaultAccess($email, $module, $username)
     {
-        // Default access for internal (home) portal
-        // module id 2 - default, role id 5 - base employee 
-        $query = "SELECT COUNT(*) AS access FROM tbl_user_modules WHERE email = ? AND module_id = 2 AND user_role_id IN(5)";
+        // Super User has global access. HRMS roles grant access to the default portal.
+        $query = "SELECT COUNT(*) AS access
+                  FROM tbl_user_modules
+                  WHERE email = ?
+                    AND enabled = 1
+                    AND (
+                        user_role_id = 1
+                        OR (module_id = 2 AND user_role_id IN (5, 11, 12, 13, 14))
+                    )";
         $this->logger->logQuery($query, [$email], 'classes', $module, $username);
         $result = $this->conn->runSingle($query, [$email]);
         return isset($result['access']) ? (int)$result['access'] : 0;
@@ -451,7 +495,11 @@ class AccessRequest
 
     public function checkAdminAccess($email, $module, $username)
     {
-        $query = "SELECT COUNT(*) AS access FROM tbl_user_modules WHERE email = ? AND module_id = 1 AND user_role_id IN(1,2)";
+        $query = "SELECT COUNT(*) AS access
+                  FROM tbl_user_modules
+                  WHERE email = ?
+                    AND enabled = 1
+                    AND user_role_id IN(1,2,11,12,13,14)";
         $this->logger->logQuery($query, [$email], 'classes', $module, $username);
         $result = $this->conn->runSingle($query, [$email]);
         return isset($result['access']) ? (int)$result['access'] : 0;
@@ -475,5 +523,44 @@ class AccessRequest
         $this->logger->logQuery($query, [$email], 'classes', $module, $username);
         $result = $this->conn->runQuery($query, [$email]);
         return isset($result[0]['user_role']) ? (int)$result[0]['user_role'] : null;
+    }
+
+    public function countActiveRoleAssignments(int $roleId): int
+    {
+        $row = $this->conn->runSingle(
+            'SELECT COUNT(DISTINCT user_id) AS total
+             FROM tbl_user_modules
+             WHERE user_role_id = ? AND enabled = 1',
+            [$roleId]
+        );
+        return (int) ($row['total'] ?? 0);
+    }
+
+    public function assignUserRole(string $email, int $moduleId, int $roleId, int $actorId): int
+    {
+        $userId = $this->getUserIdfromEmail($email, 'Access Request', (string)$actorId);
+        if (!$userId) {
+            throw new InvalidArgumentException('User not found for the provided email.');
+        }
+
+        $role = $this->conn->runSingle(
+            'SELECT id, module_id, enabled FROM tbl_user_role WHERE id = ? AND enabled = 1 LIMIT 1',
+            [$roleId]
+        );
+        if (!$role || (int)$role['module_id'] !== $moduleId) {
+            throw new InvalidArgumentException('The selected role does not belong to the selected module.');
+        }
+
+        return (int)$this->conn->insert(
+            'INSERT INTO tbl_user_modules(user_id, email, module_id, user_role_id, created_by, enabled)
+             SELECT ?, ?, ?, ?, ?, 1
+             WHERE NOT EXISTS (
+                 SELECT 1
+                 FROM tbl_user_modules
+                 WHERE user_id = ? AND module_id = ? AND user_role_id = ? AND enabled = 1
+             )',
+            [$userId, $email, $moduleId, $roleId, $actorId, $userId, $moduleId, $roleId],
+            'Role assignment added'
+        );
     }
 }

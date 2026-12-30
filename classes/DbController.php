@@ -17,7 +17,7 @@ class DBController
         $ini_file_path = __DIR__ . '/../app.ini';
         $ini_file = parse_ini_file($ini_file_path);
 
-      
+
         $this->host = $ini_file["host"];
         $this->user = $ini_file["db_user"];
         $this->password = $ini_file["db_password"];
@@ -51,17 +51,37 @@ class DBController
         $this->conn->rollback();
     }
 
+    public function runTransaction(callable $callback, $logMessage = '')
+    {
+        $this->beginTrans();
+        try {
+            $result = $callback($this->conn);
+            if ($logMessage !== '' && $result !== false && $result !== 0) {
+                $this->logActivity($logMessage);
+            }
+            $this->commitTrans();
+            return $result;
+        } catch (Throwable $ex) {
+            if ($this->conn->inTransaction()) {
+                $this->rollbackTrans();
+            }
+            throw $ex;
+        }
+    }
+
     public function runQuery($query, $params = [])
     {
+        $stmt = null;
+
         try {
-            $this->beginTrans();
             $stmt = $this->conn->prepare($query);
             $stmt->execute($params);
-            $this->commitTrans();
+
             return $stmt->fetchAll(PDO::FETCH_ASSOC);
-        } catch (PDOException $ex) {
-            $this->rollbackTrans();
-            throw $ex;
+        } finally {
+            if ($stmt !== null) {
+                $stmt->closeCursor();
+            }
         }
     }
 
@@ -81,15 +101,17 @@ class DBController
 
     public function runSingle($query, $params = [])
     {
+        $stmt = null;
+
         try {
-            $this->beginTrans();
             $stmt = $this->conn->prepare($query);
             $stmt->execute($params);
-            $this->commitTrans();
+
             return $stmt->fetch(PDO::FETCH_ASSOC);
-        } catch (PDOException $ex) {
-            $this->rollbackTrans();
-            throw $ex;
+        } finally {
+            if ($stmt !== null) {
+                $stmt->closeCursor();
+            }
         }
     }
 
@@ -261,6 +283,42 @@ class DBController
             ]);
         } catch (PDOException $ex) {
             // Activity logging must never break business writes.
+        }
+    }
+
+
+
+
+    public function callProcedure(string $procedureName, array $params = [])
+    {
+        $stmt = null;
+
+        try {
+            $placeholders = implode(',', array_fill(0, count($params), '?'));
+
+            $stmt = $this->conn->prepare(
+                "CALL {$procedureName}({$placeholders})"
+            );
+
+            $stmt->execute($params);
+
+            $result = [];
+
+            do {
+                if ($stmt->columnCount() > 0) {
+                    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+                    if (!empty($rows)) {
+                        $result[] = $rows;
+                    }
+                }
+            } while ($stmt->nextRowset());
+
+            return $result[0] ?? [];
+        } finally {
+            if ($stmt !== null) {
+                $stmt->closeCursor();
+            }
         }
     }
 }

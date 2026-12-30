@@ -5,12 +5,14 @@
 require_once __DIR__ . '/../DbController.php';
 require_once(__DIR__ . "/JWTHandler.php");
 require_once(__DIR__ . "/../Logger.php");
+require_once(__DIR__ . "/../utils/UserManagerSync.php");
 
 class UserLogin
 {
     private $conn;
     private $jwt;
     private $logger;
+    private $managerSync;
 
 
     function __construct()
@@ -20,6 +22,7 @@ class UserLogin
         $debugMode = isset($config['generic']['DEBUG_MODE']) && in_array(strtolower($config['generic']['DEBUG_MODE']), ['1', 'true'], true);
         $logDir = __DIR__ . '/../logs';
         $this->logger = new Logger($debugMode, $logDir);
+        $this->managerSync = new UserManagerSync($this->conn);
     }
 
     function validateUserLogin($username, $password, $entity_id)
@@ -49,6 +52,19 @@ class UserLogin
 
         $hash = $result['password'];
         $verify = password_verify($password, $hash);
+
+        if ($verify) {
+            try {
+                $this->managerSync->syncFromM365ByUserId($result['id']);
+            } catch (Throwable $e) {
+                $this->logger->log(
+                    'Failed to synchronize manager after successful login for user ' . $result['id'] . ': ' . $e->getMessage(),
+                    'classes',
+                    'Authentication'
+                );
+            }
+        }
+
         return [$verify, $result];
     }
 

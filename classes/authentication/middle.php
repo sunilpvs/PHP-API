@@ -14,6 +14,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 require_once($_SERVER['DOCUMENT_ROOT']."/classes/authentication/JWTHandler.php");
+require_once($_SERVER['DOCUMENT_ROOT'] . '/classes/DbController.php');
+require_once($_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/Rbac.php');
 
 
 function authenticateJWT() {
@@ -63,4 +65,9 @@ function authenticateJWT() {
 
 
     
+}
+
+function authenticateLmsJWT()
+{
+    return authenticateJWT();
 }

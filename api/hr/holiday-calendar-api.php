@@ -8,11 +8,8 @@ require_once __DIR__ . '/../../classes/hr/HolidayCalendar.php';
 require_once __DIR__ . '/../../classes/authentication/middle.php';
 require_once __DIR__ . '/../../classes/Logger.php';
 require_once __DIR__ . '/../../classes/authentication/LoginUser.php';
-require_once __DIR__ . '/../../classes/utils/ExcelImportHelper.php';
-require_once $_SERVER['DOCUMENT_ROOT'] . '/vendor/autoload.php';
-
-use PhpOffice\PhpSpreadsheet\IOFactory;
-use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
+require_once __DIR__ . '/../../classes/utils/ExcelHelper.php';
+require_once __DIR__ . '/../../classes/utils/ExcelTemplateHelper.php';
 
 authenticateJWT();
 
@@ -26,6 +23,9 @@ $input = json_decode(file_get_contents('php://input'), true);
 $input = is_array($input) ? $input : [];
 
 $holidayCalendar = new HolidayCalendar();
+$holidayConfigFilePath = $_SERVER['DOCUMENT_ROOT'] . '/excel-config/hr/holiday-calendar.ini';
+$excelHelper = new ExcelHelper($holidayConfigFilePath);
+$excelTemplateHelper = new ExcelTemplateHelper($holidayConfigFilePath);
 $auth = new UserLogin();
 $username = $auth->getUserIdFromJWT() ? $auth->getUserIdFromJWT() : 'Guest user';
 $module = 'Human Resource Management';
@@ -36,14 +36,6 @@ function normalizeHolidayDate($dateValue)
 {
     if ($dateValue === null || $dateValue === '') {
         return null;
-    }
-
-    if (is_numeric($dateValue)) {
-        try {
-            return ExcelDate::excelToDateTimeObject($dateValue)->format('Y-m-d');
-        } catch (Throwable $e) {
-            return null;
-        }
     }
 
     $timestamp = strtotime((string)$dateValue);
@@ -76,81 +68,20 @@ function getUploadFileKey()
     return null;
 }
 
-function readHolidayImportRows($filePath, $extension)
-{
-    if ($extension === 'csv') {
-        $handle = fopen($filePath, 'r');
-        if ($handle === false) {
-            throw new RuntimeException('Unable to open CSV file');
-        }
-
-        $header = fgetcsv($handle);
-        if ($header === false) {
-            fclose($handle);
-            return [];
-        }
-
-        $headerMap = [];
-        foreach ($header as $index => $columnName) {
-            $headerMap[$index] = strtolower(trim((string)$columnName));
-        }
-
-        $rows = [];
-        $line = 2;
-        while (($data = fgetcsv($handle)) !== false) {
-            $row = [];
-            foreach ($headerMap as $index => $columnName) {
-                $row[$columnName] = $data[$index] ?? '';
-            }
-            $rows[$line] = $row;
-            $line++;
-        }
-
-        fclose($handle);
-        return $rows;
-    }
-
-    $spreadsheet = IOFactory::load($filePath);
-    $sheet = $spreadsheet->getSheetByName('Holiday-Calendar');
-    if ($sheet === null) {
-        throw new RuntimeException('Sheet Holiday-Calendar not found in the uploaded Excel file');
-    }
-
-    $rawRows = $sheet->toArray(null, true, true, true);
-    if (empty($rawRows) || !isset($rawRows[1])) {
-        return [];
-    }
-
-    $headerRow = $rawRows[1];
-    $holidayNameCol = ExcelImportHelper::findHeaderColumn($headerRow, 'holiday_name');
-    $holidayDateCol = ExcelImportHelper::findHeaderColumn($headerRow, 'holiday_date');
-    $branchesCol = ExcelImportHelper::findHeaderColumn($headerRow, 'branches');
-    $descriptionCol = ExcelImportHelper::findHeaderColumn($headerRow, 'description');
-
-    if ($branchesCol === null) {
-        $branchesCol = ExcelImportHelper::findHeaderColumn($headerRow, 'branch');
-    }
-
-    $rows = [];
-    foreach ($rawRows as $index => $row) {
-        if ($index === 1) {
-            continue;
-        }
-
-        $rows[$index] = [
-            'holiday_name' => $holidayNameCol !== null ? ($row[$holidayNameCol] ?? '') : '',
-            'holiday_date' => $holidayDateCol !== null ? ($row[$holidayDateCol] ?? '') : '',
-            'branches' => $branchesCol !== null ? ($row[$branchesCol] ?? '') : '',
-            'description' => $descriptionCol !== null ? ($row[$descriptionCol] ?? '') : '',
-        ];
-    }
-
-    return $rows;
-}
-
 switch ($method) {
     case 'GET':
+        rbacAuthorize('holiday.read');
         $logger->log('Received GET request for holiday calendar', 'api', $module, $username);
+
+        if (isset($_GET['download-template']) && $_GET['download-template'] === 'true') {
+            try {
+                $excelTemplateHelper->generateTemplate();
+            } catch (Throwable $e) {
+                http_response_code(500);
+                echo json_encode(['error' => $e->getMessage()]);
+            }
+            break;
+        }
 
         if (isset($_GET['id'])) {
             if (!is_numeric($_GET['id'])) {
@@ -232,7 +163,8 @@ switch ($method) {
         break;
 
     case 'POST':
-        $logger->log('Received POST request for holiday calendar', 'api', $module, $username);
+        rbacAuthorize('holiday.manage');
+        $logger->log('Received POST request for holiday calendar', 'INFO', 'api');
 
         $fileKey = getUploadFileKey();
         if ($fileKey !== null) {
@@ -245,38 +177,32 @@ switch ($method) {
             }
 
             $fileName = $_FILES[$fileKey]['name'];
-            $fileTmp = $_FILES[$fileKey]['tmp_name'];
             $extension = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
 
-            if (!in_array($extension, ['xlsx', 'xls', 'csv'], true)) {
+            if ($extension !== 'xlsx') {
                 http_response_code(400);
-                $error = ['error' => 'Only .xlsx, .xls or .csv files are allowed'];
+                $error = ['error' => 'Only .xlsx files are allowed for the Holiday-Calendar template'];
                 echo json_encode($error);
                 $logger->logRequestAndResponse(['file' => $fileName], $error);
                 break;
             }
 
-            if ($extension === 'xlsx' && !class_exists('ZipArchive')) {
+            if (!class_exists('ZipArchive')) {
                 http_response_code(500);
                 $error = [
                     'error' => 'Server dependency missing: PHP ZipArchive extension is required to import .xlsx files',
-                    'hint' => 'Enable php_zip or upload .csv/.xls instead',
+                    'hint' => 'Enable php_zip before importing the Holiday-Calendar template',
                 ];
                 echo json_encode($error);
                 $logger->logRequestAndResponse(['file' => $fileName], $error);
                 break;
             }
 
+            $batchId = null;
             try {
-                $rows = readHolidayImportRows($fileTmp, $extension);
-
-                if (empty($rows)) {
-                    http_response_code(400);
-                    $error = ['error' => 'Import file is empty'];
-                    echo json_encode($error);
-                    $logger->logRequestAndResponse(['file' => $fileName], $error);
-                    break;
-                }
+                $excelHelper->createTemporaryTable();
+                $batchId = $excelHelper->importExcelToTemporaryTable($_FILES[$fileKey]);
+                $rows = $excelHelper->selectTemporaryTableRows($batchId);
 
                 $rowErrors = [];
                 $insertedRows = 0;
@@ -291,7 +217,7 @@ switch ($method) {
 
                     if ($holidayName === '' || $holidayDate === null || empty($branches)) {
                         $rowErrors[] = [
-                            'row' => $rowNumber,
+                            'row' => $rowNumber + 2,
                             'reason' => 'holiday_name, holiday_date and branches are required',
                         ];
                         continue;
@@ -299,7 +225,7 @@ switch ($method) {
 
                     if (!preg_match($holidayNameRegExp, $holidayName)) {
                         $rowErrors[] = [
-                            'row' => $rowNumber,
+                            'row' => $rowNumber + 2,
                             'value' => $holidayName,
                             'reason' => 'Invalid holiday_name format',
                         ];
@@ -315,14 +241,14 @@ switch ($method) {
 
                         foreach (($result['skipped_branches'] ?? []) as $skippedBranch) {
                             $rowErrors[] = [
-                                'row' => $rowNumber,
+                                'row' => $rowNumber + 2,
                                 'value' => $skippedBranch['branch'] ?? null,
                                 'reason' => $skippedBranch['reason'] ?? 'Skipped branch',
                             ];
                         }
                     } else {
                         $rowErrors[] = [
-                            'row' => $rowNumber,
+                            'row' => $rowNumber + 2,
                             'value' => $branches,
                             'reason' => $result['message'] ?? 'No branches were inserted',
                         ];
@@ -333,7 +259,7 @@ switch ($method) {
                     'message' => 'Import completed',
                     'inserted_rows' => $insertedRows,
                     'inserted_branch_mappings' => $insertedMappings,
-                    'row_errors' => ExcelImportHelper::sortRowErrors($rowErrors),
+                    'row_errors' => $rowErrors,
                     'results' => $importResults,
                 ];
 
@@ -346,6 +272,14 @@ switch ($method) {
                 echo json_encode($error);
                 $logger->log('Holiday import error: ' . $e->getMessage(), 'api', $module, $username);
                 $logger->logRequestAndResponse(['file' => $fileName], $error);
+            } finally {
+                if ($batchId !== null) {
+                    try {
+                        $excelHelper->cleanTemporaryTable($batchId);
+                    } catch (Throwable $cleanupError) {
+                        $logger->log('Holiday import cleanup error: ' . $cleanupError->getMessage(), 'api', $module, $username);
+                    }
+                }
             }
 
             break;
@@ -404,6 +338,7 @@ switch ($method) {
         break;
 
     case 'PUT':
+        rbacAuthorize('holiday.manage');
         $logger->log('Received PUT request for holiday calendar', 'api', $module, $username);
 
         if (!isset($_GET['id']) || !is_numeric($_GET['id'])) {
@@ -475,6 +410,7 @@ switch ($method) {
         break;
 
     case 'DELETE':
+        rbacAuthorize('holiday.manage');
         $logger->log('Received DELETE request for holiday calendar', 'api', $module, $username);
 
         if (!isset($_GET['id']) || !is_numeric($_GET['id'])) {

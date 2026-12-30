@@ -48,6 +48,7 @@ class ExcelHelper
         $columns = [];
         // add a batch_id column to the temporary table
         $columns[] = "`batch_id` VARCHAR(255)";
+        $columns[] = "`excel_row` INT NOT NULL";
         foreach ($this->mapping as $excelColumn => $dbColumn) {
             $columns[] = "`$dbColumn` VARCHAR(255)";
         }
@@ -91,11 +92,13 @@ class ExcelHelper
             throw new Exception("Sheet not found: " . $this->sheetName);
         }
 
-        $rows = $sheet->toArray();
+        $rows = $sheet->toArray(null, true, false, false);
 
         // trim the headers and rows to remove any leading/trailing whitespace
         $rows = array_map(function ($row) {
-            return array_map('trim', $row);
+            return array_map(function ($value) {
+                return $value === null ? '' : trim((string)$value);
+            }, $row);
         }, $rows);
 
 
@@ -109,13 +112,15 @@ class ExcelHelper
         // Get DB columns once
         $dbColumns = array_merge(
             array_values($this->mapping),
-            ["batch_id"]
+            ["batch_id", "excel_row"]
         );
 
-        $allValues = [];
+        $columns = implode(", ", array_map(fn($c) => "`$c`", $dbColumns));
+        $placeholders = implode(", ", array_fill(0, count($dbColumns), '?'));
+        $valuePlaceholders = [];
+        $insertParams = [];
 
-
-        foreach ($rows as $row) {
+        foreach ($rows as $rowIndex => $row) {
             if (count($headers) !== count($row)) continue;
             
             if (count(array_filter($row)) === 0) {
@@ -135,25 +140,17 @@ class ExcelHelper
             }
 
             $data['batch_id'] = $batchId;
-
-            // Build value row
-            $values = array_map(function ($value) {
-                if ($value === null) return "NULL";
-                return "'" . addslashes($value) . "'";
-            }, array_values($data));
-
-            $allValues[] = "(" . implode(", ", $values) . ")";
+            $data['excel_row'] = $rowIndex + 2;
+            $valuePlaceholders[] = '(' . $placeholders . ')';
+            array_push($insertParams, ...array_values($data));
         }
 
-        if (empty($allValues)) {
+        if (empty($valuePlaceholders)) {
             throw new Exception("No valid rows to insert.");
         }
 
-        $columns = implode(", ", array_map(fn($c) => "`$c`", $dbColumns));
-
-        $sql = "INSERT INTO `$tempTableName` ($columns) VALUES " . implode(", ", $allValues);
-
-        $this->conn->runQuery($sql);
+        $sql = "INSERT INTO `$tempTableName` ($columns) VALUES " . implode(', ', $valuePlaceholders);
+        $this->conn->runQuery($sql, $insertParams);
 
         return $batchId;
     }
@@ -166,8 +163,8 @@ class ExcelHelper
             throw new Exception("Module name is not defined in the configuration.");
         }
         $tempTableName = "tbl_tmp_" . strtolower($this->module);
-        $query = "SELECT * FROM `$tempTableName` WHERE `batch_id` = '$batchId'";
-        return $this->conn->runQuery($query);
+        $query = "SELECT * FROM `$tempTableName` WHERE `batch_id` = ? ORDER BY `excel_row`";
+        return $this->conn->runQuery($query, [$batchId]);
     }
 
     // clean up function - to clean the temporary table after the import is done
@@ -178,8 +175,8 @@ class ExcelHelper
             throw new Exception("Module name is not defined in the configuration.");
         }
         $tempTableName = "tbl_tmp_" . strtolower($this->module);
-        $query = "DELETE FROM `$tempTableName` WHERE `batch_id` = '$batchId'";
-        $this->conn->runQuery($query);
+        $query = "DELETE FROM `$tempTableName` WHERE `batch_id` = ?";
+        $this->conn->runQuery($query, [$batchId]);
     }
 
     // return the table name of the main table from the configuration file
@@ -210,6 +207,7 @@ class ExcelHelper
             'Employee Code' => $employee['emp_code'] ?? '',
             'First Name' => $firstName,
             'Last Name' => $lastName,
+            'Gender' => $employee['gender'] ?? '',
             'Display Name' => $employee['display_name'] ?? $employeeName,
             'Email' => $employee['email'] ?? '',
             'Personal Email' => $employee['personal_email'] ?? '',
@@ -220,6 +218,7 @@ class ExcelHelper
             'Office Location' => $employee['office_location'] ?? '',
             'Joining Date' => $employee['joining_date'] ?? '',
             'Employee Type' => $employee['emp_type'] ?? '',
+            'Monthly Gross' => $employee['monthly_gross'] ?? '',
             'Address Line 1' => $employee['add1'] ?? '',
             'Address Line 2' => $employee['add2'] ?? '',
             'City' => $employee['city'] ?? '',

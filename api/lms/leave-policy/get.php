@@ -17,7 +17,8 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/LoginUser.php'
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
 
 // Validate login and authenticate JWT
-authenticateJWT();
+authenticateLmsJWT();
+rbacAuthorizeAny(['leave.read.all', 'leave.read.assigned', 'leave.self']);
 
 // read app.ini configuration file
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini', true);
@@ -34,7 +35,7 @@ $username = $auth->getUserIdFromJWT() ? $auth->getUserIdFromJWT() : 'Guest';
 $module = 'Leave Management System';
 
 try {
-    $logger->log("Recieved $method reqeust at /api/lms/leave-policy/get.php", [], 'api', $module, $username);
+    $logger->log("Recieved $method reqeust at /api/lms/leave-policy/get.php", 'INFO', 'API');
 
 
     if (isset($_GET['id'])) {
@@ -66,7 +67,7 @@ try {
     echo json_encode(['data' => $leavePolicies]);
 
 } catch (Exception $e) {
-    $logger->log("Error processing request: " . $e->getMessage(), [], 'api', $module, $username);
+    $logger->log("Error processing request: " . $e->getMessage(), 'INFO', 'api');
     http_response_code(500);
     echo json_encode(['error' => 'An error occurred while processing your request.']);
 }

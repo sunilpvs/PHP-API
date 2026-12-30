@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/../classes/utils/UserManagerSync.php';
+
 set_time_limit(0);
 
 // IF YOU ADD ANY NEW COLUMN, REMEMBER THE COLUMN NAME IS AUTOMATICALLY CONVERTED TO LOWERCASE BY normalizeHeader() FUNCTION. 
@@ -30,6 +32,8 @@ try {
 		deleteLicensesFromEntity($connection, $entity);
 		importUsers($connection, $users, $entity);
 		importLicenses($connection, $licenses, $entity);
+		$managerSync = new UserManagerSync($connection);
+		$synchronizedManagers = $managerSync->syncEntityEmployeesFromM365((string) $entity);
 		$connection->commit();
 	} catch (Throwable $throwable) {
 		if ($connection->inTransaction()) {
@@ -43,6 +47,7 @@ try {
 	echo 'Import completed successfully.' . PHP_EOL;
 	echo 'Users imported: ' . count($users) . PHP_EOL;
 	echo 'License rows imported: ' . count($licenses) . PHP_EOL;
+	echo 'Employee managers synchronized: ' . $synchronizedManagers . PHP_EOL;
 } catch (Throwable $throwable) {
 	fwrite(STDERR, 'Import failed: ' . $throwable->getMessage() . PHP_EOL);
 	exit(1);

@@ -26,11 +26,8 @@ $input = json_decode(file_get_contents('php://input'), true);
 $input = is_array($input) ? $input : [];
 
 $salaryOb = new Salaries();
-$salaryConfigFilePath = $_SERVER['DOCUMENT_ROOT'] . '/excel-config/hr/salaries.ini';
 $incrementConfigFilePath = $_SERVER['DOCUMENT_ROOT'] . '/excel-config/hr/increments.ini';
-$salaryExcelHelper = new ExcelHelper($salaryConfigFilePath);
 $incrementExcelHelper = new ExcelHelper($incrementConfigFilePath);
-$salaryTemplateHelper = new ExcelTemplateHelper($salaryConfigFilePath);
 $incrementTemplateHelper = new ExcelTemplateHelper($incrementConfigFilePath);
 
 $auth = new UserLogin();
@@ -49,13 +46,8 @@ switch ($method) {
 		$logger->log('GET request received');
 
 		try {
-			if (isset($_GET['download-salary-template']) && $_GET['download-salary-template'] === 'true') {
-				$salaryTemplateHelper->generateTemplate();
-				salaryApiRespond(200, ['message' => 'Salary template generated successfully.'], $_GET, $logger);
-				break;
-			}
-
 			if (isset($_GET['download-increments-template']) && $_GET['download-increments-template'] === 'true') {
+				rbacAuthorize('salary.prepare');
 				$incrementTemplateHelper->generateTemplate();
 				salaryApiRespond(200, ['message' => 'Increment template generated successfully.'], $_GET, $logger);
 				break;
@@ -68,6 +60,12 @@ switch ($method) {
 				}
 
 				$employeeId = (int) $_GET['employee_id'];
+				rbacAuthorizeEmployee(
+					$employeeId,
+					'salary.read.all',
+					null,
+					'salary.read.self'
+				);
 				if (isset($_GET['active']) && strtolower((string) $_GET['active']) === 'true') {
 					$salary = $salaryOb->getActiveSalaryByEmployeeId($employeeId, $module, $username);
 					salaryApiRespond($salary ? 200 : 404, $salary ?: ['error' => 'Active salary not found.'], $_GET, $logger);
@@ -79,16 +77,14 @@ switch ($method) {
 				break;
 			}
 
+			rbacAuthorize('salary.read.all');
 			$page = isset($_GET['page']) ? max(1, (int) $_GET['page']) : 1;
 			$limit = isset($_GET['limit']) ? max(1, (int) $_GET['limit']) : 10;
 			$offset = ($page - 1) * $limit;
 			$salaries = $salaryOb->getPaginatedSalaries($offset, $limit, $module, $username);
 
 			// The model's count method is employee-scoped, so count active rows here for pagination.
-			$activeSalaries = $salaryOb->getAllSalaries($module, $username);
-			$activeCount = count(array_filter($activeSalaries, static function ($salary) {
-				return isset($salary['status_id']) && (int) $salary['status_id'] === 1;
-			}));
+			$activeCount = $salaryOb->getSalariesCount($module, $username);
 
 			salaryApiRespond(200, [
 				'total' => $activeCount,
@@ -102,6 +98,7 @@ switch ($method) {
 		break;
 
 	case 'POST':
+		rbacAuthorize('salary.prepare');
 		$logger->log('POST request received');
 
 		if (isset($_POST['import-type']) || isset($_FILES['file'])) {
@@ -113,15 +110,7 @@ switch ($method) {
 
 			try {
 				$file = $_FILES['file'];
-				if ($importType === 'salaries') {
-					$salaryExcelHelper->createTemporaryTable();
-					$batchId = $salaryExcelHelper->importExcelToTemporaryTable($file);
-					try {
-						$errorReport = $salaryOb->importSalariesFromExcel($batchId, $module, $username);
-					} finally {
-						$salaryExcelHelper->cleanTemporaryTable($batchId);
-					}
-				} elseif ($importType === 'increments') {
+				if ($importType === 'increments') {
 					$incrementExcelHelper->createTemporaryTable();
 					$batchId = $incrementExcelHelper->importExcelToTemporaryTable($file);
 					try {
@@ -130,7 +119,7 @@ switch ($method) {
 						$incrementExcelHelper->cleanTemporaryTable($batchId);
 					}
 				} else {
-					salaryApiRespond(400, ['error' => 'Import type must be salaries or increments.'], $_POST, $logger);
+					salaryApiRespond(400, ['error' => 'Only increment imports are supported.'], $_POST, $logger);
 					break;
 				}
 
@@ -152,11 +141,6 @@ switch ($method) {
 			}
 		}
 
-		if (!isset($input['status']) || !in_array((string) $input['status'], ['1', '2'], true)) {
-			salaryApiRespond(400, ['error' => 'Status must be either 1 (Active) or 2 (In-Active).'], $input, $logger);
-			break;
-		}
-
 		try {
 			$result = $salaryOb->addSalaryRecord(
 				(int) $input['employee_id'],
@@ -167,10 +151,11 @@ switch ($method) {
 				$input['notes'] ?? null,
 				$username,
 				$module,
-				$username,
-				(int) $input['status']
+				$username
 			);
 			salaryApiRespond(201, $result, $input, $logger);
+		} catch (PayrollInputLockedException | PayrollInputBusyException $exception) {
+			salaryApiRespond(409, ['error' => $exception->getMessage()], $input, $logger);
 		} catch (InvalidArgumentException $exception) {
 			salaryApiRespond(400, ['error' => $exception->getMessage()], $input, $logger);
 		} catch (Exception $exception) {

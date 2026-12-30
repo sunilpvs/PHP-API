@@ -33,16 +33,27 @@ class LeaveTypes {
 
     public function getLeaveTypeCombo($module, $username) {
         $query = 'SELECT id, leave_type_name FROM tbl_leave_types';
-        $this->logger->logQuery($query, [], 'classes', $module, $username);
+        $this->logger->logQuery($query, [], 'classes', $module);
         return $this->conn->runQuery($query);
-    }
-
+    }   
 
     public function getLeaveTypeById($id, $module, $username) {
         $query = 'SELECT id, leave_type_name, description FROM tbl_leave_types WHERE id = ?';
         $this->logger->logQuery($query, [$id], 'classes', $module, $username);
         $result = $this->conn->runQuery($query, [$id]);
         return isset($result[0]) ? $result[0] : null;
+    }
+
+    public function checkDuplicateLeaveType($leaveTypeName, $module, $username) {
+        $query = 'SELECT 1 FROM tbl_leave_types WHERE LOWER(TRIM(leave_type_name)) = LOWER(TRIM(?)) LIMIT 1';
+        $this->logger->logQuery($query, [$leaveTypeName], 'classes', $module, $username);
+        return !empty($this->conn->runSingle($query, [$leaveTypeName]));
+    }
+
+    public function checkEditDuplicateLeaveType($leaveTypeName, $id, $module, $username) {
+        $query = 'SELECT 1 FROM tbl_leave_types WHERE LOWER(TRIM(leave_type_name)) = LOWER(TRIM(?)) AND id != ? LIMIT 1';
+        $this->logger->logQuery($query, [$leaveTypeName, $id], 'classes', $module, $username);
+        return !empty($this->conn->runSingle($query, [$leaveTypeName, $id]));
     }
 
     public function createLeaveType($leaveTypeName, $description, $createdBy, $module, $username) {

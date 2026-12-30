@@ -11,9 +11,10 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/lms/LeaveRequests.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/middle.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/LoginUser.php';
-require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/utils/Logger.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
 
-authenticateJWT();
+authenticateLmsJWT();
+rbacAuthorize('leave.manage.all');
 
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini', true);
 $debugMode = isset($config['generic']['DEBUG_MODE']) && in_array(strtolower($config['generic']['DEBUG_MODE']), ['1', 'true'], true);
@@ -53,7 +54,8 @@ try {
         $adminComments,
         $updatedBy,
         $module,
-        $username
+        $username,
+        $email
     );
 
     if ($result) {

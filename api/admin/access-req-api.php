@@ -27,9 +27,12 @@ $module = 'Access Request';
 
 $method = $_SERVER['REQUEST_METHOD'];
 $input = json_decode(file_get_contents('php://input'), true);
+$input = is_array($input) ? $input : [];
+$rbac = rbacCurrent();
 
 switch ($method) {
     case 'GET':
+        rbacAuthorize('access.requests.read');
         $logger->log("GET request received");
 
         if (isset($_GET['id'])) {
@@ -81,8 +84,14 @@ switch ($method) {
             $limit = isset($_GET['limit']) ? max(1, intval($_GET['limit'])) : 10;
             $offset = ($page - 1) * $limit;
 
-            $data = $accessRequest->getPaginatedUsers($module, $username, $limit, $offset);
-            $total = $accessRequest->getTotalUsersCount($module, $username);
+            $data = $accessRequest->getPaginatedUsers(
+                $module,
+                $username,
+                $limit,
+                $offset,
+                $rbac->isSuperUser()
+            );
+            $total = $accessRequest->getTotalUsersCount($module, $username, $rbac->isSuperUser());
 
             $response = [
                 'total' => $total,
@@ -119,6 +128,58 @@ switch ($method) {
 
     case 'POST':
         $logger->log("POST request received");
+
+        if (strtolower(trim((string)($input['action'] ?? ''))) === 'assign-role') {
+            rbacAuthorize('access.roles.assign.standard');
+            $targetEmail = trim((string)($input['email'] ?? ''));
+            $targetModuleId = filter_var($input['module_id'] ?? null, FILTER_VALIDATE_INT);
+            $targetRoleId = filter_var($input['user_role'] ?? null, FILTER_VALIDATE_INT);
+            if (!filter_var($targetEmail, FILTER_VALIDATE_EMAIL)
+                || $targetModuleId === false
+                || $targetRoleId === false
+            ) {
+                http_response_code(400);
+                echo json_encode(['error' => 'A valid email, module_id, and user_role are required.']);
+                break;
+            }
+            if (!$rbac->canAssignRole((int)$targetRoleId)) {
+                http_response_code(403);
+                echo json_encode(['error' => 'You are not allowed to assign this role.']);
+                break;
+            }
+            if ($targetRoleId === Rbac::SUPER_USER_ROLE_ID && !$rbac->isSuperUser()) {
+                http_response_code(403);
+                echo json_encode(['error' => 'Only Super User can assign the Super User role.']);
+                break;
+            }
+            try {
+                $assignmentId = $accessRequest->assignUserRole(
+                    $targetEmail,
+                    (int)$targetModuleId,
+                    (int)$targetRoleId,
+                    (int)$username
+                );
+                if ($assignmentId < 1) {
+                    http_response_code(409);
+                    echo json_encode(['error' => 'The user already has this role assignment.']);
+                    break;
+                }
+                http_response_code(201);
+                echo json_encode([
+                    'message' => 'Role assigned successfully.',
+                    'data' => ['assignment_id' => $assignmentId],
+                ]);
+            } catch (InvalidArgumentException $exception) {
+                http_response_code(400);
+                echo json_encode(['error' => $exception->getMessage()]);
+            } catch (Throwable $exception) {
+                $logger->log('Role assignment failed: ' . $exception->getMessage(), 'api', $module, $username);
+                http_response_code(500);
+                echo json_encode(['error' => 'Role assignment failed.']);
+            }
+            break;
+        }
+
         $contactId = $accessRequest->getContactIdfromEmail($email, $module, $username);
 
         if (!$contactId) {
@@ -179,9 +240,9 @@ switch ($method) {
                 return;
             }
         }
-        if (!isset($input['requested_module']) || !in_array($input['requested_module'], [1, 4, 3, 5])) {
+        if (!isset($input['requested_module']) || !in_array((int)$input['requested_module'], [1, 2, 3, 4, 5], true)) {
             http_response_code(400);
-            $error = ["error" => "Invalid requested module. Use 1 for Admin  or 3 for WMS or 4 for VMS or 5 for AMS"];
+            $error = ["error" => "Invalid requested module. Use 1 for Admin, 2 for Default/HRMS, 3 for WMS, 4 for VMS, or 5 for AMS."];
             echo json_encode($error);
             $logger->logRequestAndResponse(array_merge($_GET, $input), $error);
             break;
@@ -208,6 +269,7 @@ switch ($method) {
         break;
 
     case 'PUT':
+        rbacAuthorize('access.requests.manage');
         $logger->log("PUT request received");
         $user_role_id = null;
 
@@ -231,33 +293,46 @@ switch ($method) {
             break;
         }
 
-        $userRole = $accessRequest->getRoleIdFromEmail($email, $module, $username);
-        if (!in_array($userRole, [1, 2])) {
-            http_response_code(403);
-            $error = ["error" => "You do not have permission to update access request status"];
+        $existingRequest = $accessRequest->getAccessRequestById($id, $module, $username);
+
+        if (!$existingRequest) {
+            http_response_code(404);
+            $error = ["error" => "Access request not found"];
             echo json_encode($error);
             $logger->logRequestAndResponse(array_merge($_GET, $input), $error);
             break;
         }
 
-        $existingRequest = $accessRequest->getAccessRequestById($id, $module, $username);
-
         $status = $input['status'];
         if ($status == 11) {
-            if (!isset($input['user_role']) || !in_array($input['user_role'], [2, 6, 7, 9, 10])) {
+            if (!isset($input['user_role']) || !is_numeric($input['user_role'])) {
                 http_response_code(400);
-                $error = ["error" => "Invalid user role. Use 2 for IT Admin or 6 for VMS ADMIN or 7 for VMS MANAGEMENT 
-                                        or 9 for AMS ADMIN or 10 for AMS MANAGEMENT"];
+                $error = ["error" => "A numeric user_role is required."];
                 echo json_encode($error);
                 $logger->logRequestAndResponse(array_merge($_GET, $input), $error);
                 break;
             }
-            $user_role_id = $input['user_role'];
-            if ($existingRequest['requested_module'] == 1 && !in_array($user_role_id, [2])) {
+            $user_role_id = (int)$input['user_role'];
+            if (!$rbac->canAssignRole($user_role_id)) {
+                http_response_code(403);
+                $error = ["error" => "You are not allowed to assign this role."];
+                echo json_encode($error);
+                $logger->logRequestAndResponse($input, $error);
+                break;
+            }
+            if ($existingRequest['requested_module'] == 1 && !in_array($user_role_id, [1, 2], true)) {
                 http_response_code(400);
-                $error = ["error" => "For Admin module, only IT Admin role (2) can be assigned."];
+                $error = ["error" => "For Admin module, only Super User or IT Admin can be assigned."];
                 echo json_encode($error);
                 $logger->logRequestAndResponse(array_merge($_GET, $input), $error);
+                break;
+            }
+
+            if ($existingRequest['requested_module'] == 1 && $user_role_id === 1 && !$rbac->isSuperUser()) {
+                http_response_code(403);
+                $error = ["error" => "Only Super User can assign the Super User role."];
+                echo json_encode($error);
+                $logger->logRequestAndResponse($input, $error);
                 break;
             }
 
@@ -276,6 +351,14 @@ switch ($method) {
                 $logger->logRequestAndResponse(array_merge($_GET, $input), $error);
                 break;
             }
+
+            if ($existingRequest['requested_module'] == 2 && !in_array($user_role_id, [5, 11, 12, 13, 14], true)) {
+                http_response_code(400);
+                $error = ["error" => "For Default/HRMS, use Base Employee, HRMS Operator, HRMS Admin, Finance Admin, or Employee Manager."];
+                echo json_encode($error);
+                $logger->logRequestAndResponse($input, $error);
+                break;
+            }
         }
 
 
@@ -291,7 +374,7 @@ switch ($method) {
         }
 
 
-        $result = $accessRequest->updateAccessRequestStatus($id, $user_role_id, $status, $module, $email);
+        $result = $accessRequest->updateAccessRequestStatus($id, $user_role_id, $status, $module, $username);
 
         if ($result) {
             http_response_code(200);
@@ -306,6 +389,7 @@ switch ($method) {
         break;
 
     case 'DELETE':
+        rbacAuthorize('access.roles.assign.standard');
         $logger->log("DELETE request received");
 
         if (empty($input['email']) || empty($input['user_module'])) {
@@ -319,7 +403,7 @@ switch ($method) {
         $emailToDelete = $input['email'];
         $user_module_id = (int)$input['user_module'];
 
-        $validModules = [1, 2, 3, 4, 5]; // 1=Admin, 3=WMS, 4=VMS, 5=AMS
+        $validModules = [1, 2, 3, 4, 5];
         if (!in_array($user_module_id, $validModules, true)) {
             http_response_code(400);
             $error = [
@@ -345,7 +429,7 @@ switch ($method) {
             break;
         }
 
-        if ($emailToDelete === $email) {
+        if (strcasecmp($emailToDelete, $email) === 0) {
             http_response_code(400);
             $error = ["error" => "You cannot delete your own Admin access"];
             echo json_encode($error);
@@ -353,27 +437,26 @@ switch ($method) {
             break;
         }
 
-        // if($user_module_id == 1) {
-        //     $adminCount = $accessRequest->countAdminsExcludingUser(
-        //         $emailToDelete,
-        //         $module,
-        //         $username
-        //     );
-
-        //     if ($adminCount <= 0) {
-        //         http_response_code(400);
-        //         $error = ["error" => "Cannot delete the only remaining Admin user"];
-        //         echo json_encode($error);
-        //         $logger->logRequestAndResponse($input, $error);
-        //         break;
-        //     }
-        // }
-
-        if ($user_module_id == 2) {
+        $roleId = isset($input['user_role']) && is_numeric($input['user_role'])
+            ? (int)$input['user_role']
+            : null;
+        if ($roleId === null) {
             http_response_code(400);
-            $error = ["error" => "Default module access cannot be deleted"];
+            $error = ["error" => "user_role is required so only the selected role assignment is removed."];
             echo json_encode($error);
             $logger->logRequestAndResponse($input, $error);
+            break;
+        }
+        if (!$rbac->canAssignRole($roleId)) {
+            http_response_code(403);
+            echo json_encode(["error" => "You are not allowed to remove this role."]);
+            break;
+        }
+        if ($roleId === Rbac::SUPER_USER_ROLE_ID
+            && $accessRequest->countActiveRoleAssignments(Rbac::SUPER_USER_ROLE_ID) <= 1
+        ) {
+            http_response_code(409);
+            echo json_encode(["error" => "The last active Super User cannot be removed."]);
             break;
         }
 
@@ -381,7 +464,8 @@ switch ($method) {
             $emailToDelete,
             $user_module_id,
             $module,
-            $username
+            $username,
+            $roleId
         );
 
         if ($result) {

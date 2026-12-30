@@ -32,7 +32,10 @@ class GraphHelper
                 ->setReturnType(\Microsoft\Graph\Model\User::class)
                 ->execute();
 
-            return $manager;
+            return [
+                'displayName' => $manager->getDisplayName(),
+                'mail' => $manager->getMail(),
+            ];
         } catch (Exception $e) {
             $this->logger->log('Error fetching manager for user ' . $userEmail . ': ' . $e->getMessage(), 'classes', $module, $username);
             return null;

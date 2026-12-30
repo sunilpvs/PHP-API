@@ -16,6 +16,7 @@ require "../vendor/autoload.php";
 require_once($_SERVER['DOCUMENT_ROOT'] . "/classes/authentication/JWTHandler.php");
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/DbController.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/utils/UserManagerSync.php';
 
 
 $env = getenv('APP_ENV') ?: 'local';
@@ -29,6 +30,7 @@ $dotenv->load();
 $cookieDomain = $_ENV['COOKIE_DOMAIN'];
 
 $dbObject = new DbController();
+$managerSync = new UserManagerSync($dbObject);
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini');
 $debugMode = isset($config['generic']['DEBUG_MODE']) && in_array(strtolower($config['generic']['DEBUG_MODE']), ['1', 'true'], true);
 $logDir = $_SERVER['DOCUMENT_ROOT'] . '/logs';
@@ -128,6 +130,23 @@ $subDomain = $_REQUEST['state'] ?? $_SESSION['portal'];
 $email = $me->getMail() ?? $me->getUserPrincipalName();
 $username = $email ?: 'guest';;
 
+$manager = null;
+try {
+    $manager = $graph->createRequest("GET", "/me/manager")
+        ->setReturnType(Model\User::class)
+        ->execute();
+} catch (\Throwable $e) {
+    $logger->log(
+        "Manager lookup failed for $email : " . $e->getMessage(),
+        'classes',
+        $module
+    );
+}
+
+$managerName = $manager ? $manager->getDisplayName() : '';
+$managerEmail = $manager
+    ? ($manager->getMail() ?? $manager->getUserPrincipalName() ?? '')
+    : '';
 
 // Check if user exists in your DB
 $query = 'SELECT email from tbl_users WHERE email = ?';
@@ -139,45 +158,20 @@ $existingUser = $dbObject->runQuery($query, $params);
 if (!$existingUser) {
     // User does not exist, create new user
 
-    // Get manager details
-    // handle case where user might not have a manager assigned in Azure AD
-    $manager = null;
-
-    try {
-
-        $manager = $graph->createRequest("GET", "/me/manager")
-            ->setReturnType(Model\User::class)
-            ->execute();
-    } catch (\Throwable $e) {
-
-        $logger->log(
-            "Manager lookup failed for $email : " . $e->getMessage(),
-            'classes',
-            $module
-        );
-
-        $manager = null;
-    }
-
-    $managerName = $manager ? $manager->getDisplayName() : 'No Manager';
-    $managerEmail = $manager
-        ? ($manager->getMail() ?? $manager->getUserPrincipalName())
-        : 'No Manager Email';
-
     // Create User based on OAuth details if not exists
-    $query = 'INSERT INTO tbl_contact (f_name, l_name, email, personal_email, city, state, country, emp_status, department, designation, mobile, contacttype_id, entity_id, createdBy) 
-                        VALUES (?, ?, ?, ?, 1, 1, 1, 1, 6, 14, ?, ?, 1, 1)';
+    $query = 'INSERT INTO tbl_contact (f_name, l_name, gender, email, personal_email, city, state, country, emp_status, department, designation, mobile, contacttype_id, entity_id, createdBy, pin)
+              VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, 6, 15, ?, ?, 1, 1, 0)';
     $mobilePhone = $me->getMobilePhone() ?? '';
     $lname = $me->getSurname() ?? ' ';
-    $params = [$me->getGivenName(), $lname, $email, $email, $mobilePhone, 2];
+    $params = [$me->getGivenName(), $lname, 'Male', $email, $email, $mobilePhone, 2];
     $logger->logQuery($query, $params, 'classes', $module);
     $userInsertionId = $dbObject->insert($query, $params, 'User contact created from Microsoft OAuth');
 
 
     // random password for user creation
     $dummyPassword = bin2hex(random_bytes(8)); // 16 characters
-    $query = 'INSERT INTO tbl_users(user_name, email, password, user_status, contact_id, status, entity_id, createdBy, manager, manager_email)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+    $query = 'INSERT INTO tbl_users(user_name, email, password, user_status, contact_id, status, entity_id, createdBy, manager, manager_email, code)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)';
     $hashedPassword = password_hash($dummyPassword, PASSWORD_BCRYPT);
     $params = [$email, $email, $hashedPassword, 1, $userInsertionId, 'verified', 1, 1, $managerName, $managerEmail];
     $logger->logQuery($query, $params, 'classes', $module);
@@ -206,6 +200,20 @@ $params = [$email];
 $logger->logQuery($query, $params, 'classes', $module, $username);
 $result = $dbObject->runSingle($query, $params, 'Fetch user ID for JWT from Microsoft OAuth');
 $userId = $result['id'];
+
+try {
+    if ($manager !== null) {
+        $managerSync->syncValuesByUserId($userId, $managerName, $managerEmail);
+    } else {
+        $managerSync->syncFromM365ByUserId($userId);
+    }
+} catch (Throwable $e) {
+    $logger->log(
+        "Failed to synchronize manager after successful OAuth login for $email : " . $e->getMessage(),
+        'classes',
+        $module
+    );
+}
 
 // get allowed domains for this user
 $query = "SELECT lower(m.module_name) as module FROM tbl_user_modules um 

@@ -11,9 +11,10 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/lms/LeaveRequests.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/middle.php';
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/LoginUser.php';
-require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/utils/Logger.php';
+require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
 
-authenticateJWT();
+authenticateLmsJWT();
+rbacAuthorize('leave.manage.all');
 
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini', true);
 $debugMode = isset($config['generic']['DEBUG_MODE']) && in_array(strtolower($config['generic']['DEBUG_MODE']), ['1', 'true'], true);
@@ -53,7 +54,8 @@ try {
         $adminComments,
         $updatedBy,
         $module,
-        $username
+        $username,
+        $email
     );
 
     if ($result) {
@@ -63,6 +65,10 @@ try {
         http_response_code(400);
         echo json_encode(['error' => 'Failed to approve leave request. Please ensure it is a pending new leave request.']);
     }
+} catch (InvalidArgumentException $e) {
+    $logger->log("Validation error processing request: " . $e->getMessage(), 'warning');
+    http_response_code(400);
+    echo json_encode(['error' => $e->getMessage()]);
 } catch (Exception $e) {
     $logger->log("Error processing request: " . $e->getMessage(), 'error');
     http_response_code(500);

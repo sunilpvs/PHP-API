@@ -27,7 +27,19 @@ class ExportExcelHelper
 		ob_start();
 
 		$rows = $this->conn->runQuery($query, $this->params);
-		if (empty($rows)) {
+		$this->streamWorkbook($rows);
+	}
+
+	// Same download as generateExport, for rows that are already prepared (not a plain SQL result).
+	public function generateExportFromRows(array $rows, array $headers = []): void
+	{
+		ob_start();
+		$this->streamWorkbook($rows, $headers);
+	}
+
+	private function streamWorkbook(array $rows, array $headers = []): void
+	{
+		if (empty($rows) && empty($headers)) {
 			ob_end_clean();
 			throw new Exception('No data available to export.');
 		}
@@ -36,9 +48,12 @@ class ExportExcelHelper
 		$sheet = $spreadsheet->getActiveSheet();
 		$sheet->setTitle('Export');
 
-		$headers = array_keys($rows[0]);
+		$headers = $headers ?: array_keys($rows[0]);
 		$sheet->fromArray($headers, null, 'A1');
-		$sheet->fromArray(array_map(fn($row) => array_values($row), $rows), null, 'A2');
+		$sheet->fromArray(array_map(
+			fn($row) => array_map(fn($header) => $row[$header] ?? null, $headers),
+			$rows
+		), null, 'A2');
 		$sheet->getStyle('A1:' . $sheet->getHighestColumn() . '1')->getFont()->setBold(true);
 
 		foreach (range(1, count($headers)) as $columnIndex) {

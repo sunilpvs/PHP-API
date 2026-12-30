@@ -36,7 +36,39 @@ excel-files/*.xlsx
 excel-files/*.ps1
 
 *.sql
+!db_scripts/leave-management-system.sql
+!db_scripts/attendance-management.sql
+!db_scripts/attendance-approval-time-migration.sql
+!db_scripts/attendance-approval-last-day-migration.sql
+!db_scripts/attendance-payroll-summary.sql
+!advance-management/schema.sql
 
 # Avoid design documentation
 design/
 *.txt
+
+
+docker/*
+postman/*
+
+# Skip database scripts
+db_scripts/*
+examples/*
+
+# Architecture files - skip
+advance-management/*
+lms/*
+payslip-generation/*
+tds-deduction-management/*
+variable-components/*
+
+# Skip the test files
+tests/*
+
+# Skip the mardown files
+*.md
+
+# Skip AI folders
+.agents/
+.codex/
+.vscode/

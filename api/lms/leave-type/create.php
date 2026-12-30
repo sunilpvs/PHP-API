@@ -17,7 +17,8 @@ require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/authentication/LoginUser.php'
 require_once $_SERVER['DOCUMENT_ROOT'] . '/classes/Logger.php';
 
 // Validate login and authenticate JWT
-authenticateJWT();
+authenticateLmsJWT();
+rbacAuthorize('leave.manage.all');
 
 // read app.ini configuration file
 $config = parse_ini_file($_SERVER['DOCUMENT_ROOT'] . '/app.ini', true);
@@ -63,6 +64,12 @@ try {
 
     $leaveTypeName = $input['leave_type_name'];
     $description = $input['description'];
+
+    if ($leaveTypeOb->checkDuplicateLeaveType($leaveTypeName, $module, $username)) {
+        http_response_code(409); // Conflict
+        echo json_encode(['error' => 'A leave type with this name already exists.']);
+        exit;
+    }
 
     $leaveTypeOb->createLeaveType($leaveTypeName, $description, $username, $module, $username);
 
