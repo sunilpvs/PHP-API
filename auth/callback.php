@@ -156,42 +156,74 @@ $existingUser = $dbObject->runQuery($query, $params);
 
 
 if (!$existingUser) {
-    // User does not exist, create new user
-
-    // Create User based on OAuth details if not exists
-    $query = 'INSERT INTO tbl_contact (f_name, l_name, gender, email, personal_email, city, state, country, emp_status, department, designation, mobile, contacttype_id, entity_id, createdBy, pin)
-              VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, 6, 15, ?, ?, 1, 1, 0)';
     $mobilePhone = $me->getMobilePhone() ?? '';
     $lname = $me->getSurname() ?? ' ';
-    $params = [$me->getGivenName(), $lname, 'Male', $email, $email, $mobilePhone, 2];
-    $logger->logQuery($query, $params, 'classes', $module);
-    $userInsertionId = $dbObject->insert($query, $params, 'User contact created from Microsoft OAuth');
+    $givenName = $me->getGivenName() ?: $email;
+    $hashedPassword = password_hash(bin2hex(random_bytes(8)), PASSWORD_BCRYPT);
 
+    $dbObject->runTransaction(function (PDO $pdo) use (
+        $email,
+        $givenName,
+        $lname,
+        $mobilePhone,
+        $hashedPassword,
+        $managerName,
+        $managerEmail
+    ) {
+        $statement = $pdo->prepare('SELECT id FROM tbl_contact WHERE LOWER(email) = ? LIMIT 1');
+        $statement->execute([strtolower($email)]);
+        $contactId = $statement->fetchColumn();
 
-    // random password for user creation
-    $dummyPassword = bin2hex(random_bytes(8)); // 16 characters
-    $query = 'INSERT INTO tbl_users(user_name, email, password, user_status, contact_id, status, entity_id, createdBy, manager, manager_email, code)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)';
-    $hashedPassword = password_hash($dummyPassword, PASSWORD_BCRYPT);
-    $params = [$email, $email, $hashedPassword, 1, $userInsertionId, 'verified', 1, 1, $managerName, $managerEmail];
-    $logger->logQuery($query, $params, 'classes', $module);
-    $userId = $dbObject->insert($query, $params, 'User created from Microsoft OAuth with Base Employee role');
+        if (!$contactId) {
+            $statement = $pdo->prepare(
+                'INSERT INTO tbl_contact
+                    (f_name, l_name, gender, email, personal_email, city, state, country,
+                     emp_status, department, designation, mobile, contacttype_id, entity_id, createdBy, pin)
+                 VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, 6, 15, ?, 2, 1, 1, 0)'
+            );
+            $statement->execute([$givenName, $lname, 'Male', $email, $email, $mobilePhone]);
+            $contactId = $pdo->lastInsertId();
+        }
 
+        $statement = $pdo->prepare('SELECT id FROM tbl_users WHERE LOWER(email) = ? LIMIT 1');
+        $statement->execute([strtolower($email)]);
+        $userId = $statement->fetchColumn();
 
-    $query = 'INSERT INTO tbl_user_modules(user_id, email, module_id, user_role_id, created_by)
-                        VALUES(?, ?, ?, ?, ?)';
-    $params = [$userId, $email, 2, 5, 1];
-    $logger->logQuery($query, $params, 'classes', $module);
-    $userModuleId = $dbObject->insert($query, $params, 'User module mapping created from Microsoft OAuth with Base Employee role');
+        if (!$userId) {
+            $statement = $pdo->prepare(
+                'INSERT INTO tbl_users
+                    (user_name, email, password, user_status, contact_id, status, entity_id,
+                     createdBy, manager, manager_email, code)
+                 VALUES (?, ?, ?, 1, ?, ?, 1, 1, ?, ?, 0)'
+            );
+            $statement->execute([
+                $email,
+                $email,
+                $hashedPassword,
+                $contactId,
+                'verified',
+                $managerName,
+                $managerEmail,
+            ]);
+            $userId = $pdo->lastInsertId();
+        }
 
+        $statement = $pdo->prepare(
+            'SELECT id FROM tbl_user_modules
+             WHERE user_id = ? AND module_id = 2 AND user_role_id = 5
+             LIMIT 1'
+        );
+        $statement->execute([$userId]);
 
-
-    if (!$userId || !$userInsertionId || !$userModuleId) {
-        // Handle error
-        http_response_code(500);
-        echo json_encode(["error" => "Failed to create user"]);
-        exit();
-    }
+        if (!$statement->fetchColumn()) {
+            $statement = $pdo->prepare(
+                'INSERT INTO tbl_user_modules
+                    (user_id, email, module_id, user_role_id, enabled, created_by)
+                 VALUES (?, ?, 2, 5, 1, 1)'
+            );
+            $statement->execute([$userId, $email]);
+        }
+    });
 }
 
 // get user ID for JWT
